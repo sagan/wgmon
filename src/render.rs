@@ -23,6 +23,7 @@ pub struct JsonRow {
     pub loss_pct: f64,
     pub rolling_loss_pct: f64,
     pub rate_pps: f64,
+    pub rx_mbps: f64,
     pub sessions: usize,
     pub loss_valid: bool,
     pub new_session: bool,
@@ -41,6 +42,7 @@ impl From<&Row> for JsonRow {
             loss_pct: r.loss * 100.0,
             rolling_loss_pct: r.roll_loss * 100.0,
             rate_pps: r.rate,
+            rx_mbps: r.rx_mbps,
             sessions: r.sessions,
             loss_valid: r.loss_valid,
             new_session: r.new_session,
@@ -70,6 +72,7 @@ fn colorize(s: &str, code: &str, enabled: bool) -> String {
 fn state_str(state: State, color: bool) -> String {
     match state {
         State::Ok => colorize("OK", "32", color),
+        State::Saturated => colorize("SATURATED", "36", color),
         State::Degraded => colorize("DEGRADED", "31", color),
         State::Idle => colorize("IDLE", "90", color),
         State::Rekey => colorize("REKEY", "33", color),
@@ -103,7 +106,7 @@ pub fn report(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
                 print!("\x1b[2J\x1b[H");
             }
             let header = format!(
-                "{:<14} {:<6} {:<9} {:>8} {:>9} {:>7} {:>8} {:>9} {:>9}",
+                "{:<14} {:<6} {:<10} {:>8} {:>9} {:>7} {:>8} {:>9} {:>9} {:>9}",
                 "INTERFACE",
                 "PORT",
                 "STATE",
@@ -112,13 +115,14 @@ pub fn report(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
                 "LOST",
                 "LOSS",
                 "ROLL. LOSS",
-                "RATE"
+                "RATE",
+                "BW"
             );
             if !tty && cfg.color {
                 // plain-text header still fine
             }
             println!("{header}");
-            println!("{}", "-".repeat(88));
+            println!("{}", "-".repeat(99));
             for row in rows {
                 let r = &row.report;
                 let loss = r.loss * 100.0;
@@ -135,7 +139,7 @@ pub fn report(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
                 };
                 let state = state_str(r.state, cfg.color);
                 println!(
-                    "{:<14} {:<6} {:<9} {:>8} {:>9} {:>7} {} {} {:>8.0}pps",
+                    "{:<14} {:<6} {:<10} {:>8} {:>9} {:>7} {} {} {:>6.0}pps {:>7.2}M",
                     row.iface,
                     row.port,
                     state,
@@ -144,10 +148,20 @@ pub fn report(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
                     r.lost,
                     loss_str,
                     roll_str,
-                    r.rate
+                    r.rate,
+                    r.rx_mbps
                 );
             }
         }
+    }
+    std::io::stdout().flush()
+}
+
+pub fn print_tui_footer(status: Option<&str>) -> std::io::Result<()> {
+    println!();
+    println!("keys: [p] trigger probe   [h] run hooks   [q] quit");
+    if let Some(msg) = status {
+        println!("status: {msg}");
     }
     std::io::stdout().flush()
 }

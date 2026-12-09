@@ -1,6 +1,7 @@
 //! WireGuard interface discovery via the `wg` utility.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,10 @@ pub struct WgIface {
     pub fwmark: u32,
     /// Peer endpoint IPs seen on this interface (for tc auto-detection).
     pub endpoints: Vec<String>,
+    /// First `/32` IPv4 or `/128` IPv6 found in peer AllowedIPs.
+    pub primary_ip: Option<IpAddr>,
+    /// Interface MTU (queried from sysfs, e.g. 1420).
+    pub mtu: Option<u32>,
     pub has_peers: bool,
 }
 
@@ -50,12 +55,16 @@ pub fn discover() -> Result<Vec<WgIface>> {
                 } else {
                     fwmark_str.parse().unwrap_or(0)
                 };
-                index.insert(f[0].to_string(), ifaces.len());
+                let name = f[0].to_string();
+                let mtu = iface_mtu(&name).ok();
+                index.insert(name.clone(), ifaces.len());
                 ifaces.push(WgIface {
-                    name: f[0].to_string(),
+                    name,
                     port,
                     fwmark,
                     endpoints: Vec::new(),
+                    primary_ip: None,
+                    mtu,
                     has_peers: false,
                 });
             }
@@ -70,6 +79,9 @@ pub fn discover() -> Result<Vec<WgIface>> {
                                 ifaces[i].endpoints.push(ip);
                             }
                         }
+                    }
+                    if ifaces[i].primary_ip.is_none() {
+                        ifaces[i].primary_ip = first_host_ip(f[4]);
                     }
                 }
             }
@@ -195,4 +207,56 @@ pub fn interface_index(name: &str) -> Result<i32> {
         bail!("interface {name} not found");
     }
     Ok(idx as i32)
+}
+
+/// Extract the first `/32` IPv4 or `/128` IPv6 address from a comma-separated
+/// WireGuard `allowedips` field.
+pub fn first_host_ip(allowed_ips: &str) -> Option<IpAddr> {
+    for raw in allowed_ips.split(',') {
+        let cidr = raw.trim();
+        if let Some((ip_str, prefix)) = cidr.split_once('/') {
+            if let Ok(ip) = ip_str.trim().parse::<IpAddr>() {
+                let is_host = match (ip, prefix.trim()) {
+                    (IpAddr::V4(_), "32") => true,
+                    (IpAddr::V6(_), "128") => true,
+                    _ => false,
+                };
+                if is_host {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read interface MTU from `/sys/class/net/<name>/mtu`.
+pub fn iface_mtu(name: &str) -> Result<u32> {
+    let path = format!("/sys/class/net/{name}/mtu");
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {path}"))?;
+    let mtu = raw
+        .trim()
+        .parse::<u32>()
+        .with_context(|| format!("invalid MTU in {path}: {:?}", raw.trim()))?;
+    Ok(mtu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_host_ip_selects_v6_or_v4_host_route() {
+        assert_eq!(
+            first_host_ip("fe80::c0a8:8ecf/128, 0.0.0.0/0, ::/0"),
+            Some("fe80::c0a8:8ecf".parse().unwrap())
+        );
+        assert_eq!(
+            first_host_ip("0.0.0.0/0, 192.168.142.115/32, ::/0"),
+            Some("192.168.142.115".parse().unwrap())
+        );
+        assert_eq!(first_host_ip("10.0.0.0/24, fd00::/64"), None);
+        assert_eq!(first_host_ip("(none)"), None);
+    }
 }

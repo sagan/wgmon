@@ -151,6 +151,7 @@ pub enum State {
     Rekey,
     Insufficient,
     Ok,
+    Saturated,
     Degraded,
 }
 
@@ -161,16 +162,20 @@ impl State {
             State::Rekey => "REKEY",
             State::Insufficient => "LOW",
             State::Ok => "OK",
+            State::Saturated => "SATURATED",
             State::Degraded => "DEGRADED",
         }
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct Config {
     pub min_packets: u64,
     pub loss_threshold: f64,
     pub degrade_after: u32,
     pub recover_after: u32,
+    pub saturation_ratio: f64,
+    pub max_rx_mbps: Option<f64>,
 }
 
 impl Default for Config {
@@ -180,6 +185,8 @@ impl Default for Config {
             loss_threshold: 0.05,
             degrade_after: 2,
             recover_after: 3,
+            saturation_ratio: 0.85,
+            max_rx_mbps: None,
         }
     }
 }
@@ -206,6 +213,7 @@ pub struct Report {
     pub roll_received: u64,
     pub roll_loss: f64,
     pub rate: f64,
+    pub rx_mbps: f64,
     pub sessions: usize,
     pub loss_valid: bool,
     pub new_session: bool,
@@ -233,6 +241,7 @@ impl Tracker {
     ) -> Report {
         let mut expected_total = 0u64;
         let mut received_total = 0u64;
+        let mut rx_bytes_total = 0u64;
         let mut any_new = false;
 
         let mut next_prev: HashMap<u32, Sample> = HashMap::new();
@@ -243,7 +252,9 @@ impl Tracker {
             next_prev.insert(key.receiver_index, *sample);
             match self.prev.get(&key.receiver_index) {
                 Some(prev) => {
-                    if sample.max_counter < prev.max_counter || sample.rx_packets < prev.rx_packets
+                    if sample.max_counter < prev.max_counter
+                        || sample.rx_packets < prev.rx_packets
+                        || sample.rx_bytes < prev.rx_bytes
                     {
                         // Counters moved backwards: the session was reaped
                         // and recreated (or the index was reused).
@@ -252,6 +263,7 @@ impl Tracker {
                     }
                     expected_total += sample.max_counter - prev.max_counter;
                     received_total += sample.rx_packets - prev.rx_packets;
+                    rx_bytes_total += sample.rx_bytes - prev.rx_bytes;
                 }
                 None => any_new = true,
             }
@@ -290,13 +302,33 @@ impl Tracker {
             0.0
         };
 
+        let seconds = elapsed as f64 / 1e9;
+        let rate = if seconds > 0.0 {
+            received_total as f64 / seconds
+        } else {
+            0.0
+        };
+        let rx_mbps = if seconds > 0.0 {
+            (rx_bytes_total as f64 * 8.0) / (seconds * 1_000_000.0)
+        } else {
+            0.0
+        };
+
         // Hysteresis: degrade after N consecutive bad windows, recover
         // after M consecutive good ones. A window with too few packets
         // never clears DEGRADED by itself (recovery-deadlock guard: tiny
         // keepalives show 0% loss even on a broken tunnel).
+        // If max_rx_mbps is configured and rx_mbps reaches the saturation
+        // threshold, loss is attributable to bandwidth policing rather than
+        // link degradation.
         let sufficient = expected_total >= cfg.min_packets;
+        let saturated = sufficient
+            && loss >= cfg.loss_threshold
+            && cfg
+                .max_rx_mbps
+                .is_some_and(|cap| rx_mbps >= cap * cfg.saturation_ratio);
         if sufficient {
-            if loss >= cfg.loss_threshold {
+            if loss >= cfg.loss_threshold && !saturated {
                 self.bad_streak += 1;
                 self.good_streak = 0;
             } else {
@@ -322,15 +354,10 @@ impl Tracker {
             State::Insufficient
         } else if self.degraded {
             State::Degraded
+        } else if saturated {
+            State::Saturated
         } else {
             State::Ok
-        };
-
-        let seconds = elapsed as f64 / 1e9;
-        let rate = if seconds > 0.0 {
-            received_total as f64 / seconds
-        } else {
-            0.0
         };
 
         Report {
@@ -343,6 +370,7 @@ impl Tracker {
             roll_received,
             roll_loss,
             rate,
+            rx_mbps,
             sessions: sessions.values().filter(|s| s.last_seen_ns != 0).count(),
             loss_valid: expected_total > 0 && sufficient,
             new_session: any_new,
@@ -526,5 +554,67 @@ mod tests {
         assert_eq!(r.received, 15);
         assert_eq!(r.lost, 5);
         assert!((r.loss - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bandwidth_saturation_is_not_degraded() {
+        let now = 10_000_000_000u64;
+        let cfg = Config {
+            min_packets: 100,
+            degrade_after: 2,
+            recover_after: 2,
+            max_rx_mbps: Some(8.0),
+            saturation_ratio: 0.85,
+            ..Config::default()
+        };
+        let mut tracker = Tracker::new(0);
+        let key = Key {
+            port: 51822,
+            receiver_index: 1,
+        };
+        let mut snap = HashMap::new();
+        snap.insert(
+            key,
+            Sample {
+                rx_packets: 0,
+                rx_bytes: 0,
+                max_counter: 0,
+                min_counter: 1,
+                first_seen_ns: now,
+                last_seen_ns: now,
+            },
+        );
+        tracker.step(now, &snap, 51822, &cfg);
+
+        // Over 5s, 4_875_000 bytes = 7.8 Mbps (>= 8.0 * 0.85 = 6.8 Mbps), with ~7.2% loss.
+        let s = snap.get_mut(&key).unwrap();
+        s.rx_packets = 3389;
+        s.max_counter = 3653;
+        s.rx_bytes = 4_875_000;
+        let r = tracker.step(now + 5_000_000_000, &snap, 51822, &cfg);
+        assert_eq!(r.state, State::Saturated);
+        assert!((r.rx_mbps - 7.8).abs() < 0.01);
+
+        // Second window: still saturated, never enters DEGRADED.
+        let s = snap.get_mut(&key).unwrap();
+        s.rx_packets += 3389;
+        s.max_counter += 3653;
+        s.rx_bytes += 4_875_000;
+        let r = tracker.step(now + 10_000_000_000, &snap, 51822, &cfg);
+        assert_eq!(r.state, State::Saturated);
+
+        // Now loss at low bandwidth (1 Mbps < 6.8 Mbps) triggers DEGRADED after 2 windows.
+        let mut t = now + 15_000_000_000;
+        for _ in 0..2 {
+            let s = snap.get_mut(&key).unwrap();
+            s.rx_packets += 450;
+            s.max_counter += 500;
+            s.rx_bytes += 625_000; // 1.0 Mbps over 5s
+            let r = tracker.step(t, &snap, 51822, &cfg);
+            t += 5_000_000_000;
+            if t == now + 25_000_000_000 {
+                assert_eq!(r.state, State::Degraded);
+            }
+        }
     }
 }
