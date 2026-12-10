@@ -199,6 +199,7 @@ pub struct Tracker {
     good_streak: u32,
     degraded: bool,
     last_report_ns: u64,
+    last_sufficient_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +229,19 @@ impl Tracker {
             good_streak: 0,
             degraded: false,
             last_report_ns: now_ns,
+            last_sufficient_ns: None,
         }
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
+    /// Returns `true` if a sufficient-traffic window (`expected >= min_packets`)
+    /// was observed strictly within `max_age_ns` of `now_ns`.
+    pub fn has_recent_traffic(&self, now_ns: u64, max_age_ns: u64) -> bool {
+        self.last_sufficient_ns
+            .is_some_and(|ts| now_ns.saturating_sub(ts) < max_age_ns)
     }
 
     /// Advance by one window using the latest snapshot for `port`.
@@ -322,6 +335,9 @@ impl Tracker {
         // threshold, loss is attributable to bandwidth policing rather than
         // link degradation.
         let sufficient = expected_total >= cfg.min_packets;
+        if sufficient {
+            self.last_sufficient_ns = Some(now_ns);
+        }
         let saturated = sufficient
             && loss >= cfg.loss_threshold
             && cfg
@@ -616,5 +632,71 @@ mod tests {
                 assert_eq!(r.state, State::Degraded);
             }
         }
+    }
+
+    #[test]
+    fn recent_traffic_suppresses_need_for_probe_until_stale() {
+        let now = 10_000_000_000u64;
+        let window_ns = 5_000_000_000u64;
+        let cfg = Config {
+            min_packets: 100,
+            degrade_after: 2,
+            recover_after: 3,
+            ..Config::default()
+        };
+        let recent_window_ns = cfg.recover_after.max(1) as u64 * window_ns; // 15 s
+        let mut tracker = Tracker::new(0);
+        let key = Key {
+            port: 51822,
+            receiver_index: 1,
+        };
+        let mut snap = HashMap::new();
+        snap.insert(
+            key,
+            Sample {
+                rx_packets: 0,
+                rx_bytes: 0,
+                max_counter: 0,
+                min_counter: 1,
+                first_seen_ns: now,
+                last_seen_ns: now,
+            },
+        );
+        tracker.step(now, &snap, 51822, &cfg);
+        assert!(!tracker.has_recent_traffic(now, recent_window_ns));
+
+        // Two bad windows with sufficient traffic -> DEGRADED, but traffic is recent.
+        let mut t = now;
+        for _ in 0..2 {
+            t += window_ns;
+            let s = snap.get_mut(&key).unwrap();
+            s.rx_packets += 150;
+            s.max_counter += 200;
+            let r = tracker.step(t, &snap, 51822, &cfg);
+            if t == now + 2 * window_ns {
+                assert_eq!(r.state, State::Degraded);
+            }
+        }
+        assert!(tracker.is_degraded());
+        assert!(tracker.has_recent_traffic(t, recent_window_ns));
+
+        // 2 windows of insufficient traffic (10s < 15s): still recent, no probe yet.
+        for _ in 0..2 {
+            t += window_ns;
+            let s = snap.get_mut(&key).unwrap();
+            s.rx_packets += 5;
+            s.max_counter += 5;
+            let r = tracker.step(t, &snap, 51822, &cfg);
+            assert_eq!(r.state, State::Degraded);
+            assert!(tracker.has_recent_traffic(t, recent_window_ns));
+        }
+
+        // 3rd window without sufficient traffic (15s elapsed) -> stale, probe needed.
+        // Even if traffic drops to 0 (State::Idle), is_degraded() remains true.
+        t += window_ns;
+        let r = tracker.step(t, &snap, 51822, &cfg);
+        assert_eq!(r.state, State::Idle);
+        assert!(tracker.is_degraded());
+        assert!(!tracker.has_recent_traffic(t, recent_window_ns));
     }
 }

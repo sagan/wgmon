@@ -566,6 +566,9 @@ fn cmd_run(args: RunArgs) -> Result<()> {
         .collect();
 
     let interval = Duration::from_secs(interval_secs);
+    let recent_traffic_ns = (file_cfg.recover_after.max(1) as u64)
+        .saturating_mul(interval_secs)
+        .saturating_mul(1_000_000_000);
     loop {
         if stopped.load(Ordering::Relaxed) {
             break;
@@ -604,7 +607,7 @@ fn cmd_run(args: RunArgs) -> Result<()> {
                 );
             }
 
-            if report.state == State::Degraded {
+            if entry.is_degraded() && !entry.has_recent_traffic(now_ns, recent_traffic_ns) {
                 if let Some(probe_cfg) = file_cfg.probe_for(&iface.name) {
                     let peer_ip = peer_ips.get(&iface.name).copied().flatten();
                     probe_mgr.maybe_trigger(&iface.name, iface.port, peer_ip, iface.mtu, probe_cfg);
