@@ -41,6 +41,15 @@ pub fn discover() -> Result<Vec<WgIface>> {
             "cannot run `wg show all dump` ({e}). Is WireGuard installed and the module loaded?"
         ),
     };
+    let mut ifaces = parse_dump(&dump)?;
+    for iface in &mut ifaces {
+        iface.mtu = iface_mtu(&iface.name).ok();
+    }
+    Ok(ifaces)
+}
+
+/// Parse the stdout of `wg show all dump` into `WgIface` records.
+pub fn parse_dump(dump: &str) -> Result<Vec<WgIface>> {
     let mut ifaces: Vec<WgIface> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for line in dump.lines() {
@@ -50,13 +59,15 @@ pub fn discover() -> Result<Vec<WgIface>> {
             5 => {
                 let port: u16 = f[3].parse().unwrap_or(0);
                 let fwmark_str = f[4].trim();
-                let fwmark: u32 = if let Some(hex) = fwmark_str.strip_prefix("0x").or_else(|| fwmark_str.strip_prefix("0X")) {
+                let fwmark: u32 = if let Some(hex) = fwmark_str
+                    .strip_prefix("0x")
+                    .or_else(|| fwmark_str.strip_prefix("0X"))
+                {
                     u32::from_str_radix(hex, 16).unwrap_or(0)
                 } else {
                     fwmark_str.parse().unwrap_or(0)
                 };
                 let name = f[0].to_string();
-                let mtu = iface_mtu(&name).ok();
                 index.insert(name.clone(), ifaces.len());
                 ifaces.push(WgIface {
                     name,
@@ -64,7 +75,7 @@ pub fn discover() -> Result<Vec<WgIface>> {
                     fwmark,
                     endpoints: Vec::new(),
                     primary_ip: None,
-                    mtu,
+                    mtu: None,
                     has_peers: false,
                 });
             }
@@ -170,7 +181,10 @@ pub fn tc_devices(ifaces: &[WgIface], forced: &[String]) -> Result<Vec<String>> 
                 Ok(dev) => {
                     // Do not bind to a WireGuard tunnel interface itself (it only carries
                     // decrypted inner packets, not outer WireGuard UDP packets).
-                    if !dev.is_empty() && !wg_names.contains(dev.as_str()) && !devices.contains(&dev) {
+                    if !dev.is_empty()
+                        && !wg_names.contains(dev.as_str())
+                        && !devices.contains(&dev)
+                    {
                         devices.push(dev);
                     }
                 }
@@ -187,20 +201,6 @@ pub fn tc_devices(ifaces: &[WgIface], forced: &[String]) -> Result<Vec<String>> 
 }
 
 pub fn interface_index(name: &str) -> Result<i32> {
-    // Prefer `ip link show <name>`; fall back to if_nametoindex.
-    let out = Command::new("ip")
-        .args(["-o", "link", "show", name])
-        .output();
-    if let Ok(out) = out {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(colon) = text.find(':') {
-                if let Ok(idx) = text[..colon].trim().parse::<i32>() {
-                    return Ok(idx);
-                }
-            }
-        }
-    }
     let cname = std::ffi::CString::new(name).context("interface name contains NUL")?;
     let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
     if idx == 0 {
@@ -216,12 +216,10 @@ pub fn first_host_ip(allowed_ips: &str) -> Option<IpAddr> {
         let cidr = raw.trim();
         if let Some((ip_str, prefix)) = cidr.split_once('/') {
             if let Ok(ip) = ip_str.trim().parse::<IpAddr>() {
-                let is_host = match (ip, prefix.trim()) {
-                    (IpAddr::V4(_), "32") => true,
-                    (IpAddr::V6(_), "128") => true,
-                    _ => false,
-                };
-                if is_host {
+                if matches!(
+                    (ip, prefix.trim()),
+                    (IpAddr::V4(_), "32") | (IpAddr::V6(_), "128")
+                ) {
                     return Some(ip);
                 }
             }
@@ -233,8 +231,7 @@ pub fn first_host_ip(allowed_ips: &str) -> Option<IpAddr> {
 /// Read interface MTU from `/sys/class/net/<name>/mtu`.
 pub fn iface_mtu(name: &str) -> Result<u32> {
     let path = format!("/sys/class/net/{name}/mtu");
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {path}"))?;
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("failed to read {path}"))?;
     let mtu = raw
         .trim()
         .parse::<u32>()
@@ -258,5 +255,35 @@ mod tests {
         );
         assert_eq!(first_host_ip("10.0.0.0/24, fd00::/64"), None);
         assert_eq!(first_host_ip("(none)"), None);
+    }
+
+    #[test]
+    fn endpoint_ip_parses_v4_and_bracketed_v6() {
+        assert_eq!(
+            endpoint_ip("203.0.113.10:51820").as_deref(),
+            Some("203.0.113.10")
+        );
+        assert_eq!(
+            endpoint_ip("[2001:db8::1]:51820").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(endpoint_ip("no-port"), None);
+    }
+
+    #[test]
+    fn parse_dump_extracts_interfaces_fwmark_and_peers() {
+        let dump = "\
+wg0\tpriv\tpub\t51820\t0xca6c
+wg0\tpeer1\t(none)\t[2001:db8::1]:51820\t10.0.0.2/32, 0.0.0.0/0\t0\t0\t0\toff
+wg1\tpriv\tpub\t0\toff
+";
+        let ifaces = parse_dump(dump).unwrap();
+        assert_eq!(ifaces.len(), 1);
+        assert_eq!(ifaces[0].name, "wg0");
+        assert_eq!(ifaces[0].port, 51820);
+        assert_eq!(ifaces[0].fwmark, 0xca6c);
+        assert_eq!(ifaces[0].endpoints, vec!["2001:db8::1"]);
+        assert_eq!(ifaces[0].primary_ip, Some("10.0.0.2".parse().unwrap()));
+        assert!(ifaces[0].has_peers);
     }
 }

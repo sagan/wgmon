@@ -85,25 +85,32 @@ fn aggregate(values: &[Vec<u8>]) -> Result<Option<Sample>> {
         let min_counter = u64::from_le_bytes(v[24..32].try_into().unwrap());
         let first = u64::from_le_bytes(v[32..40].try_into().unwrap());
         let last = u64::from_le_bytes(v[40..48].try_into().unwrap());
-        let s = out.get_or_insert(Sample::default());
-        s.rx_packets += rx;
-        s.rx_bytes += bytes;
-        s.max_counter = s.max_counter.max(max_counter);
-        s.min_counter = if s.min_counter == 0 || min_counter == 0 {
-            if s.min_counter == 0 {
-                min_counter
-            } else {
-                s.min_counter
+        match &mut out {
+            None => {
+                out = Some(Sample {
+                    rx_packets: rx,
+                    rx_bytes: bytes,
+                    max_counter,
+                    min_counter,
+                    first_seen_ns: first,
+                    last_seen_ns: last,
+                });
             }
-        } else {
-            s.min_counter.min(min_counter)
-        };
-        s.first_seen_ns = if s.first_seen_ns == 0 {
-            first
-        } else {
-            s.first_seen_ns.min(first)
-        };
-        s.last_seen_ns = s.last_seen_ns.max(last);
+            Some(s) => {
+                s.rx_packets += rx;
+                s.rx_bytes += bytes;
+                s.max_counter = s.max_counter.max(max_counter);
+                s.min_counter = s.min_counter.min(min_counter);
+                s.first_seen_ns = if s.first_seen_ns == 0 {
+                    first
+                } else if first == 0 {
+                    s.first_seen_ns
+                } else {
+                    s.first_seen_ns.min(first)
+                };
+                s.last_seen_ns = s.last_seen_ns.max(last);
+            }
+        }
     }
     Ok(out)
 }
@@ -125,17 +132,20 @@ pub fn snapshot(stats: &Map) -> Result<HashMap<Key, Sample>> {
     Ok(out)
 }
 
-/// Delete sessions silent for longer than `max_idle_secs`.
-pub fn gc_stale(stats: &Map, max_idle_secs: u64) -> Result<usize> {
-    let now = monotonic_ns();
-    if now == 0 {
+/// Delete sessions silent for longer than `max_idle_secs`, reusing an existing snapshot.
+pub fn gc_stale(
+    stats: &Map,
+    snap: &HashMap<Key, Sample>,
+    now_ns: u64,
+    max_idle_secs: u64,
+) -> Result<usize> {
+    if now_ns == 0 {
         return Ok(0);
     }
-    let snap = snapshot(stats)?;
     let max_idle_ns = max_idle_secs.saturating_mul(1_000_000_000);
     let mut removed = 0;
-    for (key, sample) in &snap {
-        if sample.last_seen_ns != 0 && now.saturating_sub(sample.last_seen_ns) > max_idle_ns {
+    for (key, sample) in snap {
+        if sample.last_seen_ns != 0 && now_ns.saturating_sub(sample.last_seen_ns) > max_idle_ns {
             stats
                 .delete(&key.to_bytes())
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -205,6 +215,7 @@ pub struct Tracker {
 #[derive(Debug, Clone)]
 pub struct Report {
     pub state: State,
+    pub degraded: bool,
     pub expected: u64,
     pub received: u64,
     pub lost: u64,
@@ -257,6 +268,10 @@ impl Tracker {
         let mut rx_bytes_total = 0u64;
         let mut any_new = false;
 
+        // Reject implausible per-window counter jumps (e.g. an unauthenticated
+        // spoofed packet with counter = 2^60 on pre-decrypt hooks).
+        const MAX_PLAUSIBLE_COUNTER_JUMP: u64 = 1_000_000_000;
+
         let mut next_prev: HashMap<u32, Sample> = HashMap::new();
         for (key, sample) in sessions {
             if key.port != port {
@@ -274,15 +289,31 @@ impl Tracker {
                         any_new = true;
                         continue;
                     }
-                    expected_total += sample.max_counter - prev.max_counter;
+                    let delta_expected = sample.max_counter - prev.max_counter;
+                    if delta_expected > MAX_PLAUSIBLE_COUNTER_JUMP {
+                        continue;
+                    }
+                    expected_total += delta_expected;
                     received_total += sample.rx_packets - prev.rx_packets;
                     rx_bytes_total += sample.rx_bytes - prev.rx_bytes;
                 }
-                None => any_new = true,
+                None => {
+                    // If this session started after our previous report and we
+                    // saw counter 0, we know the full counter range (0..=max)
+                    // and can account for it immediately without a blind REKEY window.
+                    if self.last_report_ns != 0
+                        && sample.first_seen_ns > self.last_report_ns
+                        && sample.min_counter == 0
+                        && sample.max_counter < MAX_PLAUSIBLE_COUNTER_JUMP
+                    {
+                        expected_total += sample.max_counter + 1;
+                        received_total += sample.rx_packets;
+                        rx_bytes_total += sample.rx_bytes;
+                    } else {
+                        any_new = true;
+                    }
+                }
             }
-        }
-        if self.prev.keys().any(|k| !next_prev.contains_key(k)) {
-            any_new = true;
         }
         self.prev = next_prev;
 
@@ -376,8 +407,14 @@ impl Tracker {
             State::Ok
         };
 
+        let sessions_for_port = sessions
+            .iter()
+            .filter(|(k, s)| k.port == port && s.last_seen_ns != 0)
+            .count();
+
         Report {
             state,
+            degraded: self.degraded,
             expected: expected_total,
             received: received_total,
             lost: expected_total.saturating_sub(received_total),
@@ -387,7 +424,7 @@ impl Tracker {
             roll_loss,
             rate,
             rx_mbps,
-            sessions: sessions.values().filter(|s| s.last_seen_ns != 0).count(),
+            sessions: sessions_for_port,
             loss_valid: expected_total > 0 && sufficient,
             new_session: any_new,
         }
@@ -692,11 +729,178 @@ mod tests {
         }
 
         // 3rd window without sufficient traffic (15s elapsed) -> stale, probe needed.
-        // Even if traffic drops to 0 (State::Idle), is_degraded() remains true.
+        // Even if traffic drops to 0 (State::Idle), is_degraded() and report.degraded remain true.
         t += window_ns;
         let r = tracker.step(t, &snap, 51822, &cfg);
         assert_eq!(r.state, State::Idle);
+        assert!(r.degraded);
         assert!(tracker.is_degraded());
         assert!(!tracker.has_recent_traffic(t, recent_window_ns));
+    }
+
+    fn encode_stat_val(s: Sample) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(48);
+        buf.extend_from_slice(&s.rx_packets.to_le_bytes());
+        buf.extend_from_slice(&s.rx_bytes.to_le_bytes());
+        buf.extend_from_slice(&s.max_counter.to_le_bytes());
+        buf.extend_from_slice(&s.min_counter.to_le_bytes());
+        buf.extend_from_slice(&s.first_seen_ns.to_le_bytes());
+        buf.extend_from_slice(&s.last_seen_ns.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn aggregate_preserves_zero_min_counter_across_cpus() {
+        let cpu0 = encode_stat_val(Sample {
+            rx_packets: 10,
+            rx_bytes: 1000,
+            max_counter: 12,
+            min_counter: 0,
+            first_seen_ns: 100,
+            last_seen_ns: 500,
+        });
+        let cpu1 = encode_stat_val(Sample {
+            rx_packets: 5,
+            rx_bytes: 500,
+            max_counter: 14,
+            min_counter: 3,
+            first_seen_ns: 200,
+            last_seen_ns: 600,
+        });
+        let cpu2_unused = encode_stat_val(Sample::default());
+
+        let agg = aggregate(&[cpu1.clone(), cpu0.clone(), cpu2_unused])
+            .unwrap()
+            .unwrap();
+        assert_eq!(agg.rx_packets, 15);
+        assert_eq!(agg.rx_bytes, 1500);
+        assert_eq!(agg.min_counter, 0);
+        assert_eq!(agg.max_counter, 14);
+        assert_eq!(agg.first_seen_ns, 100);
+        assert_eq!(agg.last_seen_ns, 600);
+    }
+
+    #[test]
+    fn rekey_with_counter_zero_eliminates_blind_window() {
+        let now = 10_000_000_000u64;
+        let cfg = Config {
+            min_packets: 10,
+            ..Config::default()
+        };
+        let mut tracker = Tracker::new(now);
+
+        // Initial tick establishes last_report_ns.
+        let mut snap = HashMap::new();
+        tracker.step(now, &snap, 51822, &cfg);
+
+        // New keypair starts after last_report_ns with min_counter == 0,
+        // counters 0..=19 (20 expected), 18 received -> 10% loss accounted immediately.
+        snap.insert(
+            Key {
+                port: 51822,
+                receiver_index: 333,
+            },
+            Sample {
+                rx_packets: 18,
+                rx_bytes: 1800,
+                max_counter: 19,
+                min_counter: 0,
+                first_seen_ns: now + 1_000_000_000,
+                last_seen_ns: now + 4_000_000_000,
+            },
+        );
+        let r = tracker.step(now + 5_000_000_000, &snap, 51822, &cfg);
+        assert!(!r.new_session);
+        assert_eq!(r.expected, 20);
+        assert_eq!(r.received, 18);
+        assert_eq!(r.lost, 2);
+        assert!((r.loss - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gc_reaped_session_does_not_produce_spurious_rekey() {
+        let now = 10_000_000_000u64;
+        let cfg = Config {
+            min_packets: 100,
+            ..Config::default()
+        };
+        let mut tracker = Tracker::new(0);
+        let old_key = Key {
+            port: 51822,
+            receiver_index: 1,
+        };
+        let active_key = Key {
+            port: 51822,
+            receiver_index: 2,
+        };
+        let mut snap = HashMap::new();
+        snap.insert(
+            old_key,
+            Sample {
+                rx_packets: 10,
+                rx_bytes: 100,
+                max_counter: 10,
+                min_counter: 1,
+                first_seen_ns: now,
+                last_seen_ns: now,
+            },
+        );
+        snap.insert(
+            active_key,
+            Sample {
+                rx_packets: 50,
+                rx_bytes: 500,
+                max_counter: 50,
+                min_counter: 1,
+                first_seen_ns: now,
+                last_seen_ns: now,
+            },
+        );
+        tracker.step(now, &snap, 51822, &cfg);
+
+        // GC reaps old_key; active_key receives 5 keepalive packets (< min_packets).
+        snap.remove(&old_key);
+        let s = snap.get_mut(&active_key).unwrap();
+        s.rx_packets += 5;
+        s.max_counter += 5;
+        let r = tracker.step(now + 5_000_000_000, &snap, 51822, &cfg);
+        assert!(!r.new_session);
+        assert_eq!(r.state, State::Insufficient);
+    }
+
+    #[test]
+    fn implausible_counter_jump_is_ignored() {
+        let now = 10_000_000_000u64;
+        let cfg = Config {
+            min_packets: 10,
+            degrade_after: 1,
+            ..Config::default()
+        };
+        let mut tracker = Tracker::new(0);
+        let key = Key {
+            port: 51822,
+            receiver_index: 42,
+        };
+        let mut snap = HashMap::new();
+        snap.insert(
+            key,
+            Sample {
+                rx_packets: 100,
+                rx_bytes: 1000,
+                max_counter: 100,
+                min_counter: 1,
+                first_seen_ns: now,
+                last_seen_ns: now,
+            },
+        );
+        tracker.step(now, &snap, 51822, &cfg);
+
+        // Spoofed packet jumps max_counter to 2^60.
+        let s = snap.get_mut(&key).unwrap();
+        s.rx_packets += 1;
+        s.max_counter = 1u64 << 60;
+        let r = tracker.step(now + 5_000_000_000, &snap, 51822, &cfg);
+        assert_eq!(r.expected, 0);
+        assert!(!r.degraded);
     }
 }

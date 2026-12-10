@@ -43,8 +43,8 @@ struct stat_key {
 };
 
 /* Per-CPU counters: no locks are used (bpf_spin_lock is not permitted in
- * tracing programs such as kprobes). rx_count/rx_bytes use XADD atomics,
- * max_counter uses CAS; everything else is scratch space.
+ * tracing programs such as kprobes). Each CPU updates only its own slot
+ * with preemption disabled, so plain loads/stores are safe.
  */
 struct stat_val {
 	__u64 rx_packets;
@@ -68,7 +68,7 @@ struct stat_val {
 #define WGMON_BE16(x) (x)
 #endif
 
-#define WGMON_MAP_TYPE_PERCPU_HASH 5
+#define WGMON_MAP_TYPE_LRU_PERCPU_HASH 10
 #define WGMON_BPF_ANY 0
 #define WGMON_BPF_NOEXIST 1
 

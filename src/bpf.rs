@@ -8,7 +8,31 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
 use anyhow::{bail, Context, Result};
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
-use libbpf_rs::{Link, Map, MapCore, MapFlags, TcHook, TC_INGRESS};
+use libbpf_rs::{Link, Map, MapCore, MapFlags, OpenObject, TcHook, TC_INGRESS};
+
+use crate::config::{HookBackend, KprobeSym};
+
+/// Backing storage for libbpf `OpenObject`s across all three backends.
+pub struct OpenObjects {
+    kprobe: MaybeUninit<OpenObject>,
+    tc: MaybeUninit<OpenObject>,
+    sock: MaybeUninit<OpenObject>,
+}
+
+impl OpenObjects {
+    pub fn uninit() -> Self {
+        Self {
+            kprobe: MaybeUninit::uninit(),
+            tc: MaybeUninit::uninit(),
+            sock: MaybeUninit::uninit(),
+        }
+    }
+}
+
+/// Distinctive TC filter priority and handle so wgmon does not overwrite or
+/// collide with other tc/eBPF programs (e.g. Cilium or manual priority-1 rules).
+const WGMON_TC_PRIORITY: u32 = 49152;
+const WGMON_TC_HANDLE: u32 = 0x5747;
 
 mod kprobe_skel {
     include!(concat!(env!("OUT_DIR"), "/kprobe.skel.rs"));
@@ -75,14 +99,14 @@ impl<'obj> Backend<'obj> {
 }
 
 impl<'obj> Drop for Backend<'obj> {
-    /// Remove the tc hooks so that a stopped wgmon leaves no filters behind.
-    /// (libbpf-rs does not do this on its own.)
+    /// Detach only wgmon's own tc filters so that a stopped wgmon leaves no
+    /// filters behind without removing other programs' ingress filters.
     /// Sockets in Backend::Socket are automatically closed on drop, which detaches
     /// the socket filters in the kernel.
     fn drop(&mut self) {
         if let Backend::Tc { hooks, .. } = self {
             for hook in hooks.iter_mut() {
-                let _ = hook.destroy();
+                let _ = hook.detach();
             }
         }
     }
@@ -100,9 +124,9 @@ fn has_symbol(name: &str) -> bool {
 }
 
 fn load_kprobe<'obj>(
-    open_object: &'obj mut MaybeUninit<libbpf_rs::OpenObject>,
+    open_object: &'obj mut MaybeUninit<OpenObject>,
     enabled_ports: &[u16],
-    symbol: &KprobeSymbol,
+    symbol: KprobeSym,
 ) -> Result<Backend<'obj>> {
     let builder = KprobeSkelBuilder::default();
     let open_skel = builder
@@ -119,9 +143,9 @@ fn load_kprobe<'obj>(
     // Prefer the post-validation probe (data already points at the
     // WireGuard header); fall back to the entry-point probe.
     let chosen = match symbol {
-        KprobeSymbol::ConsumeData => "wg_packet_consume_data",
-        KprobeSymbol::Receive => "wg_packet_receive",
-        KprobeSymbol::Auto => {
+        KprobeSym::ConsumeData => "wg_packet_consume_data",
+        KprobeSym::Receive => "wg_packet_receive",
+        KprobeSym::Auto => {
             if has_symbol("wg_packet_consume_data") {
                 "wg_packet_consume_data"
             } else {
@@ -168,7 +192,8 @@ fn load_tc<'obj>(
         let mut hook = TcHook::new(skel.progs.wgmon_tc.as_fd());
         hook.ifindex(ifindex)
             .attach_point(TC_INGRESS)
-            .priority(1)
+            .priority(WGMON_TC_PRIORITY)
+            .handle(WGMON_TC_HANDLE)
             .create()?;
         hook.replace(true).attach()?;
         hooks.push(hook);
@@ -200,6 +225,10 @@ fn load_socket<'obj>(
     let mut sockets = Vec::new();
 
     let targets: Vec<i32> = if ifindexes.is_empty() {
+        eprintln!(
+            "wgmon: warning: socket filter binding to all interfaces (ifindex=0); \
+             on bridge/bond/VLAN hosts packets may be double-counted — specify --dev / dev: in config"
+        );
         vec![0]
     } else {
         ifindexes.to_vec()
@@ -214,8 +243,7 @@ fn load_socket<'obj>(
             )
         };
         if sock < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to open AF_PACKET socket");
+            return Err(std::io::Error::last_os_error()).context("failed to open AF_PACKET socket");
         }
         let sock_fd = unsafe { OwnedFd::from_raw_fd(sock) };
 
@@ -248,8 +276,9 @@ fn load_socket<'obj>(
                 )
             };
             if ret < 0 {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("failed to bind AF_PACKET socket to ifindex {ifindex}"));
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("failed to bind AF_PACKET socket to ifindex {ifindex}")
+                });
             }
         }
 
@@ -273,57 +302,50 @@ fn load_socket<'obj>(
     Ok(Backend::Socket {
         skel,
         sockets,
-        dev_count: if ifindexes.is_empty() { 0 } else { ifindexes.len() },
+        dev_count: if ifindexes.is_empty() {
+            0
+        } else {
+            ifindexes.len()
+        },
     })
-}
-
-pub enum Hook {
-    Auto,
-    Kprobe,
-    Tc,
-    Socket,
-}
-
-pub enum KprobeSymbol {
-    Auto,
-    ConsumeData,
-    Receive,
 }
 
 /// Load the requested backend.
 pub fn load<'obj>(
-    open_object: &'obj mut MaybeUninit<libbpf_rs::OpenObject>,
-    open_object_tc: &'obj mut MaybeUninit<libbpf_rs::OpenObject>,
-    open_object_sock: &'obj mut MaybeUninit<libbpf_rs::OpenObject>,
-    hook: &Hook,
+    objects: &'obj mut OpenObjects,
+    hook: HookBackend,
     dev_ifindexes: &[i32],
     ports: &[u16],
-    symbol: &KprobeSymbol,
+    symbol: KprobeSym,
 ) -> Result<Backend<'obj>> {
     match hook {
-        Hook::Kprobe => load_kprobe(open_object, ports, symbol),
-        Hook::Tc => {
+        HookBackend::Kprobe => load_kprobe(&mut objects.kprobe, ports, symbol),
+        HookBackend::Tc => {
             if dev_ifindexes.is_empty() {
                 bail!("tc backend needs at least one physical device (--dev)");
             }
-            load_tc(open_object_tc, dev_ifindexes, ports)
+            load_tc(&mut objects.tc, dev_ifindexes, ports)
         }
-        Hook::Socket => load_socket(open_object_sock, dev_ifindexes, ports),
-        Hook::Auto => match load_kprobe(open_object, ports, symbol) {
+        HookBackend::Socket => load_socket(&mut objects.sock, dev_ifindexes, ports),
+        HookBackend::Auto => match load_kprobe(&mut objects.kprobe, ports, symbol) {
             Ok(b) => Ok(b),
             Err(e_kprobe) => {
                 eprintln!("kprobe backend unavailable ({e_kprobe}); falling back to tc");
                 if !dev_ifindexes.is_empty() {
-                    match load_tc(open_object_tc, dev_ifindexes, ports) {
+                    match load_tc(&mut objects.tc, dev_ifindexes, ports) {
                         Ok(b) => return Ok(b),
                         Err(e_tc) => {
-                            eprintln!("tc backend unavailable ({e_tc}); falling back to socket filter");
+                            eprintln!(
+                                "tc backend unavailable ({e_tc}); falling back to socket filter"
+                            );
                         }
                     }
                 } else {
-                    eprintln!("tc backend skipped (no physical devices); falling back to socket filter");
+                    eprintln!(
+                        "tc backend skipped (no physical devices); falling back to socket filter"
+                    );
                 }
-                load_socket(open_object_sock, dev_ifindexes, ports)
+                load_socket(&mut objects.sock, dev_ifindexes, ports)
             }
         },
     }

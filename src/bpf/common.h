@@ -8,7 +8,7 @@
 #include "types.h"
 
 struct {
-	__uint(type, WGMON_MAP_TYPE_PERCPU_HASH);
+	__uint(type, WGMON_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 1024);
 	__type(key, struct stat_key);
 	__type(value, struct stat_val);
@@ -65,10 +65,18 @@ static __always_inline int record_packet(__u16 port, __u32 receiver_index,
 		}
 
 		now = bpf_ktime_get_ns();
-		__sync_fetch_and_add(&v->rx_packets, segs);
-		__sync_fetch_and_add(&v->rx_bytes, bytes);
-		if (!v->first_seen_ns)
+		v->rx_packets += segs;
+		v->rx_bytes += bytes;
+
+		/* Use first_seen_ns == 0 as the "unset" sentinel so that a
+		 * legitimate counter value of 0 is preserved in min_counter.
+		 */
+		if (!v->first_seen_ns) {
 			v->first_seen_ns = now;
+			v->min_counter = counter;
+		} else if (counter < v->min_counter) {
+			v->min_counter = counter;
+		}
 		v->last_seen_ns = now;
 
 		/* For GRO aggregated packets, counter is the first packet's
@@ -79,11 +87,6 @@ static __always_inline int record_packet(__u16 port, __u32 receiver_index,
 		old = v->max_counter;
 		if (max_in_bundle > old)
 			v->max_counter = max_in_bundle;
-
-		/* min_counter is diagnostic only. */
-		old = v->min_counter;
-		if (!old || counter < old)
-			v->min_counter = counter;
 	}
 	return 0;
 }

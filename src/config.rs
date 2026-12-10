@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::wg::WgIface;
@@ -39,7 +40,7 @@ fn default_gc_secs() -> u64 {
     600
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum HookBackend {
     #[default]
@@ -58,20 +59,12 @@ pub enum KprobeSym {
     Receive,
 }
 
-fn default_ping_count() -> u32 {
-    120
-}
-
 fn default_ping_interval_ms() -> u64 {
     40
 }
 
 fn default_ping_timeout_ms() -> u64 {
     2000
-}
-
-fn default_iperf_duration_secs() -> u32 {
-    5
 }
 
 fn default_custom_timeout_secs() -> u64 {
@@ -102,7 +95,7 @@ pub enum HookEventKind {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum HookConfig {
     Shell {
         #[serde(default)]
@@ -191,11 +184,13 @@ impl HookConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ProbeConfig {
     Ping {
-        #[serde(default = "default_ping_count")]
-        count: u32,
+        /// Number of pings to send. When omitted, auto-sized to cover
+        /// `recover_after + 1` full windows with >= `min_packets` per window.
+        #[serde(default)]
+        count: Option<u32>,
         #[serde(default = "default_ping_interval_ms")]
         interval_ms: u64,
         #[serde(default = "default_ping_timeout_ms")]
@@ -204,8 +199,10 @@ pub enum ProbeConfig {
         cooldown_secs: u64,
     },
     Iperf3 {
-        #[serde(default = "default_iperf_duration_secs")]
-        duration_secs: u32,
+        /// Probe duration in seconds. When omitted, auto-sized to cover
+        /// `recover_after + 1` full windows.
+        #[serde(default)]
+        duration_secs: Option<u32>,
         #[serde(default)]
         bitrate_mbps: Option<f64>,
         #[serde(default)]
@@ -239,7 +236,7 @@ impl ProbeConfig {
                 timeout_ms,
                 ..
             } => {
-                if *count == 0 {
+                if *count == Some(0) {
                     bail!("{ctx}.count must be > 0");
                 }
                 if *interval_ms == 0 {
@@ -254,7 +251,7 @@ impl ProbeConfig {
                 bitrate_mbps,
                 ..
             } => {
-                if *duration_secs == 0 {
+                if *duration_secs == Some(0) {
                     bail!("{ctx}.duration_secs must be > 0");
                 }
                 if let Some(bw) = bitrate_mbps {
@@ -281,7 +278,7 @@ impl ProbeConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FileConfig {
     /// Observation window in seconds (default: 5).
     #[serde(default = "default_interval_secs")]
@@ -363,7 +360,7 @@ impl Default for FileConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IfaceConfig {
     /// Expected maximum ingress bandwidth in Mbps (e.g. remote peer's egress cap).
     pub max_rx_mbps: Option<f64>,
@@ -379,6 +376,18 @@ impl FileConfig {
     pub fn validate(&self) -> Result<()> {
         if self.interval_secs == 0 {
             bail!("config: interval_secs must be > 0");
+        }
+        if self.min_packets == 0 {
+            bail!("config: min_packets must be > 0");
+        }
+        if self.degrade_after == 0 {
+            bail!("config: degrade_after must be > 0");
+        }
+        if self.recover_after == 0 {
+            bail!("config: recover_after must be > 0");
+        }
+        if self.gc_secs == 0 {
+            bail!("config: gc_secs must be > 0");
         }
         if !self.loss_threshold.is_finite()
             || self.loss_threshold <= 0.0
@@ -464,7 +473,9 @@ pub fn load_optional(explicit_path: Option<&Path>) -> Result<FileConfig> {
 pub fn generate_sample(ifaces: &[WgIface]) -> String {
     let mut out = String::new();
     out.push_str("# wgmon daemon configuration (/etc/wgmon.yaml)\n");
-    out.push_str("# Used by `wgmon run`. Run `wgmon watch` for interactive TUI without config.\n\n");
+    out.push_str(
+        "# Used by `wgmon run`. Run `wgmon watch` for interactive TUI without config.\n\n",
+    );
     out.push_str("# Observation window in seconds.\n");
     out.push_str("interval_secs: 5\n\n");
     out.push_str("# eBPF backend (auto | kprobe | tc | socket) and optional physical devices.\n");
@@ -482,10 +493,13 @@ pub fn generate_sample(ifaces: &[WgIface]) -> String {
     out.push_str("# Suppress state_change hooks for IDLE / LOW / REKEY transitions.\n");
     out.push_str("ignore_noisy_transitions: true\n\n");
 
-    out.push_str("# Default active probe triggered when a link enters DEGRADED.\n");
+    out.push_str(
+        "# Default active probe triggered when a link is DEGRADED and lacks recent traffic.\n",
+    );
+    out.push_str("# Omit `count` to auto-size the burst for (recover_after + 1) full windows.\n");
     out.push_str("default_probe:\n");
     out.push_str("  type: ping\n");
-    out.push_str("  count: 120\n");
+    out.push_str("  # count: 500\n");
     out.push_str("  interval_ms: 40\n");
     out.push_str("  timeout_ms: 2000\n");
     out.push_str("  cooldown_secs: 60\n\n");
@@ -515,7 +529,9 @@ pub fn generate_sample(ifaces: &[WgIface]) -> String {
                 "  {}: # port={} mtu={} inferred_peer_ip={}\n",
                 iface.name, iface.port, mtu_str, ip_str
             ));
-            out.push_str("    # Expected max ingress bandwidth in Mbps (e.g. remote peer egress cap):\n");
+            out.push_str(
+                "    # Expected max ingress bandwidth in Mbps (e.g. remote peer egress cap):\n",
+            );
             out.push_str("    # max_rx_mbps: 8.0\n");
             if let Some(ip) = iface.primary_ip {
                 out.push_str(&format!("    # peer_ip: {ip}\n"));
@@ -557,7 +573,8 @@ mod tests {
 
     #[test]
     fn missing_config_errors() {
-        let err = load_required(Some(Path::new("/nonexistent/wgmon-test-missing.yaml"))).unwrap_err();
+        let err =
+            load_required(Some(Path::new("/nonexistent/wgmon-test-missing.yaml"))).unwrap_err();
         assert!(err.to_string().contains("failed to read config"));
         let err_opt =
             load_optional(Some(Path::new("/nonexistent/wgmon-test-missing.yaml"))).unwrap_err();
@@ -566,10 +583,8 @@ mod tests {
 
     #[test]
     fn invalid_max_rx_mbps_rejected() {
-        let cfg: FileConfig = serde_yaml_ng::from_str(
-            "interfaces:\n  wg0:\n    max_rx_mbps: 0\n",
-        )
-        .unwrap();
+        let cfg: FileConfig =
+            serde_yaml_ng::from_str("interfaces:\n  wg0:\n    max_rx_mbps: 0\n").unwrap();
         assert!(cfg.validate().is_err());
     }
 
@@ -610,5 +625,28 @@ hooks:
         let parsed: FileConfig = serde_yaml_ng::from_str(&sample).unwrap();
         parsed.validate().unwrap();
         assert!(parsed.interfaces.contains_key("wg42pandatc"));
+    }
+
+    #[test]
+    fn zero_hysteresis_and_threshold_values_rejected() {
+        for yaml in [
+            "interval_secs: 0\n",
+            "min_packets: 0\n",
+            "degrade_after: 0\n",
+            "recover_after: 0\n",
+            "gc_secs: 0\n",
+        ] {
+            let cfg: FileConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            assert!(cfg.validate().is_err(), "expected error for: {yaml}");
+        }
+    }
+
+    #[test]
+    fn unknown_yaml_fields_rejected() {
+        let typo = "loss_treshold: 0.05\n";
+        assert!(serde_yaml_ng::from_str::<FileConfig>(typo).is_err());
+
+        let iface_typo = "interfaces:\n  wg0:\n    max_rx_mbp: 10.0\n";
+        assert!(serde_yaml_ng::from_str::<FileConfig>(iface_typo).is_err());
     }
 }

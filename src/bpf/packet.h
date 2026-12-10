@@ -128,22 +128,39 @@ static __always_inline int filter_packet(struct __sk_buff *skb)
 
 	if (load_bytes(skb, l4_off, l4, 8))
 		return 0;
-	/* l4[2..3] is the destination port, network byte order. */
+	/* l4[2..3] is the destination port, l4[4..5] is the UDP length (both network byte order). */
+	{
+		__u32 udp_payload_off = l4_off + 8;
+		__u16 udp_len = (__u16)((l4[4] << 8) | l4[5]);
 
-	if (load_bytes(skb, l4_off + 8, &hdr, sizeof(hdr)))
-		return 0;
-	if (WGMON_LE32(hdr.type) != 4)
-		return 0;
+		/* A valid WireGuard DATA packet has at least a 16-byte header
+		 * plus a 16-byte Poly1305 authentication tag (32 bytes of UDP
+		 * payload, i.e. udp_len >= 40). For UDP GRO packets, udp_len
+		 * may be 0 or reflect a single segment, so also validate skb->len.
+		 */
+		if (skb->len < udp_payload_off + 32)
+			return 0;
+		if (udp_len != 0 && udp_len < 40)
+			return 0;
 
-	__u32 segs = skb->gso_segs;
-	if (segs == 0)
-		segs = 1;
+		if (load_bytes(skb, udp_payload_off, &hdr, sizeof(hdr)))
+			return 0;
+		if (WGMON_LE32(hdr.type) != 4)
+			return 0;
 
-	return record_packet((__u16)((l4[2] << 8) | l4[3]),
-			     WGMON_LE32(hdr.receiver_index),
-			     WGMON_LE64(hdr.counter),
-			     (__u64)skb->len,
-			     segs);
+		__u32 segs = skb->gso_segs;
+		if (segs == 0)
+			segs = 1;
+
+		/* Normalize rx_bytes to UDP payload length across all backends. */
+		__u64 payload_bytes = (__u64)(skb->len - udp_payload_off);
+
+		return record_packet((__u16)((l4[2] << 8) | l4[3]),
+				     WGMON_LE32(hdr.receiver_index),
+				     WGMON_LE64(hdr.counter),
+				     payload_bytes,
+				     segs);
+	}
 }
 
 #endif /* WGMON_PACKET_H */

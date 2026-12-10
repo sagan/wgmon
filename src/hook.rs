@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::net::IpAddr;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -21,6 +22,7 @@ pub struct IfaceSnapshot {
     pub iface: String,
     pub port: u16,
     pub state: String,
+    pub degraded: bool,
     pub old_state: Option<String>,
     pub expected: u64,
     pub received: u64,
@@ -75,38 +77,23 @@ impl HookManager {
         std::thread::Builder::new()
             .name("wgmon-hook".into())
             .spawn(move || {
-                while let Ok(ev) = rx.recv() {
-                    let mut ran = 0usize;
-                    let mut last_err: Option<String> = None;
-                    for (idx, hook) in hooks.iter().enumerate() {
-                        if !ev.force && !hook.handles(ev.kind) {
-                            continue;
-                        }
-                        let name = hook.display_name(idx);
-                        if verbose && status_sink.is_none() {
-                            println!(
-                                "wgmon: running hook {name} for event={}",
-                                ev.ctx.event
-                            );
-                        }
-                        if let Err(e) = execute_hook(hook, &ev.ctx, verbose, status_sink.is_none()) {
-                            let msg = format!("hook {name} failed: {e}");
-                            if status_sink.is_none() {
-                                println!("wgmon: {msg}");
+                while let Ok(mut ev) = rx.recv() {
+                    // Coalesce backlogged state_change events during flapping so
+                    // slow hooks run against the latest snapshot instead of
+                    // piling up stale transitions. Never drop startup/manual events.
+                    if ev.kind == HookEventKind::StateChange && !ev.force {
+                        while let Ok(next) = rx.try_recv() {
+                            if next.kind == HookEventKind::StateChange && !next.force {
+                                ev = next;
+                            } else {
+                                // Run the coalesced state change first, then handle `next`.
+                                run_hook_batch(&hooks, &ev, verbose, &status_sink);
+                                ev = next;
+                                break;
                             }
-                            last_err = Some(msg);
-                        } else {
-                            ran += 1;
                         }
                     }
-                    if let Some(ref sink) = status_sink {
-                        if let Ok(mut s) = sink.lock() {
-                            *s = Some(match last_err {
-                                Some(err) => err,
-                                None => format!("ran {ran} hook(s) (event={})", ev.ctx.event),
-                            });
-                        }
-                    }
+                    run_hook_batch(&hooks, &ev, verbose, &status_sink);
                 }
             })
             .expect("failed to spawn hook worker thread");
@@ -203,6 +190,42 @@ impl HookManager {
     }
 }
 
+fn run_hook_batch(
+    hooks: &[HookConfig],
+    ev: &HookEvent,
+    verbose: bool,
+    status_sink: &Option<Arc<Mutex<Option<String>>>>,
+) {
+    let mut ran = 0usize;
+    let mut last_err: Option<String> = None;
+    for (idx, hook) in hooks.iter().enumerate() {
+        if !ev.force && !hook.handles(ev.kind) {
+            continue;
+        }
+        let name = hook.display_name(idx);
+        if verbose && status_sink.is_none() {
+            println!("wgmon: running hook {name} for event={}", ev.ctx.event);
+        }
+        if let Err(e) = execute_hook(hook, &ev.ctx, verbose, status_sink.is_none()) {
+            let msg = format!("hook {name} failed: {e}");
+            if status_sink.is_none() {
+                println!("wgmon: {msg}");
+            }
+            last_err = Some(msg);
+        } else {
+            ran += 1;
+        }
+    }
+    if let Some(ref sink) = status_sink {
+        if let Ok(mut s) = sink.lock() {
+            *s = Some(match last_err {
+                Some(err) => err,
+                None => format!("ran {ran} hook(s) (event={})", ev.ctx.event),
+            });
+        }
+    }
+}
+
 fn build_interfaces_map(
     rows: &[Row],
     peer_ips: &HashMap<String, Option<IpAddr>>,
@@ -217,6 +240,7 @@ fn build_interfaces_map(
                 iface: row.iface.clone(),
                 port: row.port,
                 state: r.state.as_str().to_string(),
+                degraded: r.degraded,
                 old_state: None,
                 expected: r.expected,
                 received: r.received,
@@ -293,9 +317,8 @@ fn execute_hook(
         } => {
             let src = match (content, template) {
                 (Some(c), _) => c.clone(),
-                (None, Some(path)) => std::fs::read_to_string(path).with_context(|| {
-                    format!("failed to read template {}", path.display())
-                })?,
+                (None, Some(path)) => std::fs::read_to_string(path)
+                    .with_context(|| format!("failed to read template {}", path.display()))?,
                 (None, None) => bail!("template hook has neither `content` nor `template`"),
             };
             let changed = render_template_str(&src, output, ctx)?;
@@ -323,11 +346,15 @@ fn run_shell_hook(command: &str, timeout_secs: u64, ctx: &HookContext) -> Result
         cmd.env("WGMON_IFACE", &cur.iface);
         cmd.env("WGMON_PORT", cur.port.to_string());
         cmd.env("WGMON_NEW_STATE", &cur.state);
+        cmd.env("WGMON_DEGRADED", if cur.degraded { "1" } else { "0" });
         if let Some(ref old) = cur.old_state {
             cmd.env("WGMON_OLD_STATE", old);
         }
         cmd.env("WGMON_LOSS_PCT", format!("{:.2}", cur.loss_pct));
-        cmd.env("WGMON_ROLL_LOSS_PCT", format!("{:.2}", cur.rolling_loss_pct));
+        cmd.env(
+            "WGMON_ROLL_LOSS_PCT",
+            format!("{:.2}", cur.rolling_loss_pct),
+        );
         cmd.env("WGMON_RX_PPS", format!("{:.2}", cur.rate_pps));
         cmd.env("WGMON_RX_MBPS", format!("{:.2}", cur.rx_mbps));
         cmd.env("WGMON_EXPECTED", cur.expected.to_string());
@@ -339,12 +366,16 @@ fn run_shell_hook(command: &str, timeout_secs: u64, ctx: &HookContext) -> Result
     }
 
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.process_group(0);
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn shell hook `{command}`"))?;
-    let status = run_with_timeout(child, Duration::from_secs(timeout_secs))?;
+    let (status, stderr) = run_with_timeout(child, Duration::from_secs(timeout_secs))?;
     if !status.success() {
-        bail!("shell hook `{command}` exited with {status}");
+        if stderr.is_empty() {
+            bail!("shell hook `{command}` exited with {status}");
+        }
+        bail!("shell hook `{command}` exited with {status}: {stderr}");
     }
     Ok(())
 }
@@ -352,11 +383,7 @@ fn run_shell_hook(command: &str, timeout_secs: u64, ctx: &HookContext) -> Result
 /// Render `src` (Jinja2 template string) with `ctx` and atomically write to
 /// `output_path` only if the content differs from the existing file. Returns
 /// `true` if written.
-pub fn render_template_str(
-    src: &str,
-    output_path: &Path,
-    ctx: &HookContext,
-) -> Result<bool> {
+pub fn render_template_str(src: &str, output_path: &Path, ctx: &HookContext) -> Result<bool> {
     let mut env = minijinja::Environment::new();
     env.add_template("tmpl", src)
         .context("invalid Jinja2 template")?;
@@ -407,6 +434,7 @@ mod tests {
             port: 51820,
             report: Report {
                 state,
+                degraded: state == State::Degraded,
                 expected: 100,
                 received: 100,
                 lost: 0,
@@ -463,6 +491,7 @@ mod tests {
                 iface: "wg0".to_string(),
                 port: 51820,
                 state: "DEGRADED".to_string(),
+                degraded: true,
                 old_state: Some("OK".to_string()),
                 expected: 100,
                 received: 80,

@@ -83,6 +83,9 @@ static __always_inline int parse_and_record(void *skb_ptr, int hdr_off)
 	if (!data)
 		return 0;
 	(void)bpf_core_read(&bytes, sizeof(bytes), &skb->len);
+	/* Require at least 16-byte WG header + 16-byte Poly1305 tag. */
+	if (bytes < (__u32)(hdr_off + 32))
+		return 0;
 
 	if (bpf_probe_read_kernel(&hdr, sizeof(hdr), data + hdr_off))
 		return 0;
@@ -93,9 +96,11 @@ static __always_inline int parse_and_record(void *skb_ptr, int hdr_off)
 				  data + hdr_off - 6))
 		return 0;
 
+	/* Normalize rx_bytes to UDP payload length across all backends. */
 	return record_packet(WGMON_BE16(dport_be),
 			     WGMON_LE32(hdr.receiver_index),
-			     WGMON_LE64(hdr.counter), bytes, 1);
+			     WGMON_LE64(hdr.counter),
+			     (__u64)(bytes - (__u32)hdr_off), 1);
 }
 
 SEC("kprobe/wg_packet_consume_data")

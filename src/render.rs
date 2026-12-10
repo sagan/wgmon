@@ -1,6 +1,7 @@
 //! Output formatting: a live table on TTY, plain text otherwise, or NDJSON.
 
 use std::io::{IsTerminal, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -14,9 +15,13 @@ pub struct Row {
 
 #[derive(Serialize)]
 pub struct JsonRow {
+    pub ts_ms: u64,
+    pub window_secs: u64,
+    pub backend: String,
     pub iface: String,
     pub port: u16,
     pub state: String,
+    pub degraded: bool,
     pub expected: u64,
     pub received: u64,
     pub lost: u64,
@@ -29,13 +34,17 @@ pub struct JsonRow {
     pub new_session: bool,
 }
 
-impl From<&Row> for JsonRow {
-    fn from(row: &Row) -> Self {
+impl JsonRow {
+    pub fn from_row(row: &Row, ts_ms: u64, window_secs: u64, backend: &str) -> Self {
         let r = &row.report;
         Self {
+            ts_ms,
+            window_secs,
+            backend: backend.to_string(),
             iface: row.iface.clone(),
             port: row.port,
             state: r.state.as_str().to_string(),
+            degraded: r.degraded,
             expected: r.expected,
             received: r.received,
             lost: r.lost,
@@ -54,6 +63,7 @@ pub struct Config {
     pub format: Format,
     pub color: bool,
     pub window_secs: u64,
+    pub backend: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,15 +79,49 @@ fn colorize(s: &str, code: &str, enabled: bool) -> String {
     format!("\x1b[{code}m{s}\x1b[0m")
 }
 
-fn state_str(state: State, color: bool) -> String {
-    match state {
-        State::Ok => colorize("OK", "32", color),
-        State::Saturated => colorize("SATURATED", "36", color),
-        State::Degraded => colorize("DEGRADED", "31", color),
-        State::Idle => colorize("IDLE", "90", color),
-        State::Rekey => colorize("REKEY", "33", color),
-        State::Insufficient => colorize("LOW", "33", color),
-    }
+/// Format state padded to `width` visible columns BEFORE applying ANSI color
+/// escapes, so columns after STATE never shift when color is enabled.
+fn state_str_padded(state: State, width: usize, color: bool) -> String {
+    let padded = format!("{:<width$}", state.as_str());
+    let code = match state {
+        State::Ok => "32",
+        State::Saturated => "36",
+        State::Degraded => "31",
+        State::Idle => "90",
+        State::Rekey => "33",
+        State::Insufficient => "33",
+    };
+    colorize(&padded, code, color)
+}
+
+pub fn format_table_row(row: &Row, color: bool) -> String {
+    let r = &row.report;
+    let loss = r.loss * 100.0;
+    let roll = r.roll_loss * 100.0;
+    let loss_str = if r.loss_valid {
+        format!("{loss:>7.2}%")
+    } else {
+        "      -".to_string()
+    };
+    let roll_str = if r.roll_expected > 0 {
+        format!("{roll:>8.2}%")
+    } else {
+        "       -".to_string()
+    };
+    let state = state_str_padded(r.state, 10, color);
+    format!(
+        "{:<14} {:<6} {} {:>8} {:>9} {:>7} {} {} {:>6.0}pps {:>7.2}M",
+        row.iface,
+        row.port,
+        state,
+        r.received,
+        r.expected,
+        r.lost,
+        loss_str,
+        roll_str,
+        r.rate,
+        r.rx_mbps
+    )
 }
 
 pub fn print_header(cfg: &Config, backend_desc: &str, started_unix: u64) {
@@ -95,8 +139,17 @@ pub fn print_header(cfg: &Config, backend_desc: &str, started_unix: u64) {
 pub fn report(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
     match cfg.format {
         Format::Json => {
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             for row in rows {
-                let json = serde_json::to_string(&JsonRow::from(row))?;
+                let json = serde_json::to_string(&JsonRow::from_row(
+                    row,
+                    ts_ms,
+                    cfg.window_secs,
+                    &cfg.backend,
+                ))?;
                 println!("{json}");
             }
         }
@@ -118,39 +171,10 @@ pub fn report(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
                 "RATE",
                 "BW"
             );
-            if !tty && cfg.color {
-                // plain-text header still fine
-            }
             println!("{header}");
             println!("{}", "-".repeat(99));
             for row in rows {
-                let r = &row.report;
-                let loss = r.loss * 100.0;
-                let roll = r.roll_loss * 100.0;
-                let loss_str = if r.loss_valid {
-                    format!("{loss:>7.2}%")
-                } else {
-                    "      -".to_string()
-                };
-                let roll_str = if r.roll_expected > 0 {
-                    format!("{roll:>8.2}%")
-                } else {
-                    "       -".to_string()
-                };
-                let state = state_str(r.state, cfg.color);
-                println!(
-                    "{:<14} {:<6} {:<10} {:>8} {:>9} {:>7} {} {} {:>6.0}pps {:>7.2}M",
-                    row.iface,
-                    row.port,
-                    state,
-                    r.received,
-                    r.expected,
-                    r.lost,
-                    loss_str,
-                    roll_str,
-                    r.rate,
-                    r.rx_mbps
-                );
+                println!("{}", format_table_row(row, cfg.color));
             }
         }
     }
@@ -172,6 +196,65 @@ pub fn report_once(rows: &[Row], cfg: &Config) -> std::io::Result<()> {
         format: cfg.format,
         color: false,
         window_secs: cfg.window_secs,
+        backend: cfg.backend.clone(),
     };
     report(rows, &plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn colored_table_row_aligns_identically_to_plain() {
+        for state in [
+            State::Ok,
+            State::Degraded,
+            State::Saturated,
+            State::Idle,
+            State::Rekey,
+            State::Insufficient,
+        ] {
+            let row = Row {
+                iface: "wg0".to_string(),
+                port: 51820,
+                report: Report {
+                    state,
+                    degraded: state == State::Degraded,
+                    expected: 200,
+                    received: 195,
+                    lost: 5,
+                    loss: 0.025,
+                    roll_expected: 200,
+                    roll_received: 195,
+                    roll_loss: 0.025,
+                    rate: 39.0,
+                    rx_mbps: 1.23,
+                    sessions: 1,
+                    loss_valid: true,
+                    new_session: false,
+                },
+            };
+            let plain = format_table_row(&row, false);
+            let colored = format_table_row(&row, true);
+            assert_eq!(strip_ansi(&colored), plain);
+        }
+    }
 }
